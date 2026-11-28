@@ -31,6 +31,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const PROFILE: &str = "carry-proof-profile";
 const MACHINE_KEY: &str = "00c0ffee00c0ffee-direct";
+const CLAUDE_MODEL: &str = "claude-agent/opus";
 const TURN_LIMIT: Duration = Duration::from_secs(60);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -81,7 +82,11 @@ async fn seed_old_store() -> TestResult {
     )
     .await?;
 
-    // 6. A Cursor session, if this Engine can make one without a Cursor sign-in.
+    // 6. A Claude session with two completed turns, through the offline Claude stub.
+    let claude = seed_claude_session(&client, &workspace_id, &chat_folder).await?;
+    let seeded = [seeded, vec![("claude", claude)]].concat();
+
+    // 7. A Cursor session, if this Engine can make one without a Cursor sign-in.
     let cursor = create_cursor_session(&client, &workspace_id, &other_folder).await;
 
     let mut sessions = Vec::new();
@@ -260,6 +265,105 @@ fn confirm_isolated(root: &Path) -> TestResult<PathBuf> {
         return Err(format!("{} already exists; use a fresh root", store.display()).into());
     }
     Ok(store)
+}
+
+/// The stub SDK (on `PATH` through the proof's fake `npm`) keeps the conversation the way Claude
+/// Code does, so the new Engine can only continue it by resuming this same Claude session.
+async fn seed_claude_session(
+    client: &NakodeClient,
+    workspace_id: &str,
+    folder: &Path,
+) -> TestResult<String> {
+    sign_in_to_claude(client).await?;
+    wait_for_model(client, CLAUDE_MODEL).await?;
+
+    let request = api::CreateSessionRequest {
+        workspace_id: workspace_id.to_owned(),
+        title: Some("Carry Claude".to_owned()),
+        model_id: Some(CLAUDE_MODEL.to_owned()),
+        working_directory: Some(folder.to_string_lossy().into_owned()),
+        profile_id: Some(PROFILE.to_owned()),
+        bridge: Some(api::SessionBridgeIntent {
+            kind: api::OrchestratorKind::Chat as i32,
+            lifecycle: api::BridgeLifecycle::Open as i32,
+            display_title: "Carry Claude".to_owned(),
+        }),
+        ..Default::default()
+    };
+    let claude = client.create_session_request(request).await?;
+    eprintln!("carry seed: created Carry Claude = {claude}");
+    prompt_and_wait(client, &claude, "First Claude turn before cutover").await?;
+    prompt_and_wait(client, &claude, "Second Claude turn before cutover").await?;
+    Ok(claude)
+}
+
+/// A synthetic brokered Claude sign-in: an access token used as it is and never refreshed, so no
+/// OAuth endpoint is contacted. The stub SDK ignores it.
+async fn sign_in_to_claude(client: &NakodeClient) -> TestResult {
+    client
+        .add_provider_account(api::AddProviderAccountRequest {
+            mutation: None,
+            provider_id: "claude-agent".to_owned(),
+            label: "Carry proof".to_owned(),
+        })
+        .await?;
+    let account_id = client
+        .list_provider_accounts("", "claude-agent")
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("no Claude account")?
+        .account_id;
+    let expires_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        + 3_600_000;
+    client
+        .set_provider_account_credential(api::SetProviderAccountCredentialRequest {
+            mutation: None,
+            provider_id: "claude-agent".to_owned(),
+            account_id,
+            kind: "oauth_brokered".to_owned(),
+            credential: json!({
+                "access_token": "carry-proof-fixture-only",
+                "expires_at_ms": expires_at_ms,
+            })
+            .to_string(),
+        })
+        .await?;
+    client
+        .set_provider_enabled(api::SetProviderEnabledRequest {
+            mutation: None,
+            provider_id: "claude-agent".to_owned(),
+            enabled: true,
+        })
+        .await?;
+    Ok(())
+}
+
+async fn wait_for_model(client: &NakodeClient, model: &str) -> TestResult {
+    let started = Instant::now();
+    loop {
+        if let Ok(state) = client.get_workspace("", None).await
+            && state.models.iter().any(|candidate| candidate.id == model)
+        {
+            return Ok(());
+        }
+        if started.elapsed() > TURN_LIMIT {
+            let state = client.get_workspace("", None).await?;
+            let models = state
+                .models
+                .iter()
+                .map(|candidate| &candidate.id)
+                .collect::<Vec<_>>();
+            return Err(format!(
+                "{model} never became available; models {models:?}; providers {:#?}",
+                state.providers
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn start_service(binary: &Path, root: &Path) -> TestResult<PathBuf> {
