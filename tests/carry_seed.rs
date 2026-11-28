@@ -41,7 +41,9 @@ async fn seed_old_store() -> TestResult {
     let store = confirm_isolated(&root)?;
 
     // The old machine home, laid out the way the old desktop install laid it out.
-    let machine_home = root.join("home/.fstack/desktop-hosts").join(MACHINE_KEY);
+    // The cutover rehearsal names the key its Hub gives the machine, and seeds a second home.
+    let key = std::env::var("CARRY_MACHINE_KEY").unwrap_or_else(|_| MACHINE_KEY.to_owned());
+    let machine_home = root.join("home/.fstack/desktop-hosts").join(&key);
     let chat_folder = machine_home.join("nakode/chats/carry-chat");
     let worktree = machine_home.join("worktrees/carry-stack/repo");
     let other_folder = machine_home.join("nakode/chats/other");
@@ -50,7 +52,7 @@ async fn seed_old_store() -> TestResult {
     }
     fs::write(worktree.join("README.md"), "carry proof worktree\n")?;
 
-    let binary = root.join("bin/nakode");
+    let binary = root.join("bin").join(&key).join("nakode");
     fs::create_dir_all(binary.parent().ok_or("bin")?)?;
     fs::copy(env!("CARGO_BIN_EXE_nakode"), &binary)?;
     let socket = start_service(&binary, &root)?;
@@ -82,9 +84,14 @@ async fn seed_old_store() -> TestResult {
     )
     .await?;
 
-    // 6. A Claude session with two completed turns, through the offline Claude stub.
-    let claude = seed_claude_session(&client, &workspace_id, &chat_folder).await?;
-    let seeded = [seeded, vec![("claude", claude)]].concat();
+    // 6. A Claude session with two completed turns, through the offline Claude stub. A second home
+    // in a shared store skips it: the Claude sign-in it would add again belongs to the first.
+    let seeded = if std::env::var("CARRY_SHARED_STORE").as_deref() == Ok("1") {
+        seeded
+    } else {
+        let claude = seed_claude_session(&client, &workspace_id, &chat_folder).await?;
+        [seeded, vec![("claude", claude)]].concat()
+    };
 
     // 7. A Cursor session, if this Engine can make one without a Cursor sign-in.
     let cursor = create_cursor_session(&client, &workspace_id, &other_folder).await;
@@ -113,14 +120,13 @@ async fn seed_old_store() -> TestResult {
         "listed_session_ids": listed.sessions.iter().map(|summary| summary.id.clone()).collect::<Vec<_>>(),
         "sessions": sessions,
     });
-    fs::write(
-        root.join("old-manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
-    eprintln!(
-        "carry seed: wrote {}",
-        root.join("old-manifest.json").display()
-    );
+    let manifest_path = if key == MACHINE_KEY {
+        root.join("old-manifest.json")
+    } else {
+        root.join(format!("old-manifest-{key}.json"))
+    };
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    eprintln!("carry seed: wrote {}", manifest_path.display());
     Ok(())
 }
 
@@ -261,7 +267,8 @@ fn confirm_isolated(root: &Path) -> TestResult<PathBuf> {
             return Err(format!("{name} {} is outside {}", path.display(), root.display()).into());
         }
     }
-    if store.exists() {
+    // A second home of the rehearsal writes into the one store, as the old version's homes did.
+    if store.exists() && std::env::var("CARRY_SHARED_STORE").as_deref() != Ok("1") {
         return Err(format!("{} already exists; use a fresh root", store.display()).into());
     }
     Ok(store)
