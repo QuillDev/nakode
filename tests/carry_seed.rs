@@ -45,7 +45,9 @@ async fn seed_old_store() -> TestResult {
     let key = std::env::var("CARRY_MACHINE_KEY").unwrap_or_else(|_| MACHINE_KEY.to_owned());
     let machine_home = root.join("home/.fstack/desktop-hosts").join(&key);
     let chat_folder = machine_home.join("nakode/chats/carry-chat");
-    let worktree = machine_home.join("worktrees/carry-stack/repo");
+    // A ticket agent works at its stack's root; the repository checkout is inside it.
+    let stack = machine_home.join("worktrees/carry-stack");
+    let worktree = stack.join("repo");
     let other_folder = machine_home.join("nakode/chats/other");
     for directory in [&chat_folder, &worktree, &other_folder] {
         fs::create_dir_all(directory)?;
@@ -79,7 +81,7 @@ async fn seed_old_store() -> TestResult {
         &client,
         &workspace_id,
         &chat_folder,
-        &worktree,
+        &stack,
         &other_folder,
     )
     .await?;
